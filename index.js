@@ -149,7 +149,6 @@ app.get('/debug-sandbox', (req, res) => {
 });
 
     res.json({ results, cwd: process.cwd(), platform: process.platform });
-});
 // =========================================================================
 // [Q4] - INTELLIGENT CAPABILITY SCANNER (/scan)
 // =========================================================================
