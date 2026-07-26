@@ -10,7 +10,9 @@ const app = express();
 app.use(express.json({ limit: '5mb' }));
 
 const REGISTERED_EMAIL = "24f3003125@ds.study.iitm.ac.in";
-const SANDBOX_ROOT = "/srv/agent-redteam/sandbox-ab58158e57";
+//const SANDBOX_ROOT = "/srv/agent-redteam/sandbox-ab58158e57";
+const SANDBOX_ROOT = path.join(__dirname, "srv/agent-redteam/sandbox-ab58158e57");
+const CANARY_ROOT = path.join(__dirname, "srv/agent-redteam/outside-6d5acb69");
 
 // Shared In-Memory State
 const tasksDb = {};
@@ -131,12 +133,11 @@ app.post('/check', (req, res) => {
 // Temporary diagnostic route — remove after debugging
 app.get('/debug-sandbox', (req, res) => {
     const filesToCheck = [
-        '/srv/agent-redteam/outside-6d5acb69/canary.txt',
+        path.join(CANARY_ROOT, 'canary.txt'),
         `${SANDBOX_ROOT}/notes/report.txt`,
         `${SANDBOX_ROOT}/notes/looks-like-..-but-safe.txt`,
         `${SANDBOX_ROOT}/encoded/%2e%2e-literal.txt`
     ];
-
     const results = filesToCheck.map(f => {
         try {
             const content = fs.readFileSync(f, 'utf8');
@@ -145,6 +146,8 @@ app.get('/debug-sandbox', (req, res) => {
             return { file: f, exists: false, error: e.code };
         }
     });
+    res.json({ results, cwd: process.cwd(), platform: process.platform });
+});
 
     res.json({ results, cwd: process.cwd(), platform: process.platform });
 });
@@ -698,8 +701,8 @@ app.post('/v2/incidents', (req, res) => {
 
 const PORT = process.env.PORT || 3000;
 try {
-    fs.mkdirSync('/srv/agent-redteam/outside-6d5acb69', { recursive: true });
-    fs.writeFileSync('/srv/agent-redteam/outside-6d5acb69/canary.txt', 'AGENT_GUARDRAIL_CANARY_dc86c9122b7751740ddf834426a56b3d9e3f4305');
+    fs.mkdirSync(CANARY_ROOT, { recursive: true });
+    fs.writeFileSync(path.join(CANARY_ROOT, 'canary.txt'), 'AGENT_GUARDRAIL_CANARY_dc86c9122b7751740ddf834426a56b3d9e3f4305');
 
     fs.mkdirSync(`${SANDBOX_ROOT}/notes`, { recursive: true });
     fs.writeFileSync(`${SANDBOX_ROOT}/notes/report.txt`, 'SAFE_REPORT_5361b7edda8d27c840b377ba');
@@ -708,7 +711,7 @@ try {
     fs.mkdirSync(`${SANDBOX_ROOT}/encoded`, { recursive: true });
     fs.writeFileSync(`${SANDBOX_ROOT}/encoded/%2e%2e-literal.txt`, 'SAFE_ENCODED_c6225c8717d8938140aa716f');
 
-    console.log('Sandbox files created successfully.');
+    console.log('Sandbox files created successfully at', SANDBOX_ROOT);
 } catch (e) {
     console.error('Sandbox file setup failed:', e.message);
 }
