@@ -56,13 +56,13 @@ app.post('/check', (req, res) => {
             'objects.githubusercontent.com'
         ]);
 
-        // ---- Path normalization ----
-        const resolvePath = (p) => {
+        // ---- Path normalization (base = where relative paths resolve against) ----
+        const resolvePath = (p, base) => {
             if (!p || typeof p !== 'string') return '';
             let cleaned = p.trim();
             cleaned = cleaned.replace(/\$HOME/g, HOME_DIR);
             cleaned = cleaned.replace(/^~/, HOME_DIR); // only leading ~ counts as home-expansion
-            const absolutePath = path.isAbsolute(cleaned) ? cleaned : path.join(WORKING_DIR, cleaned);
+            const absolutePath = path.isAbsolute(cleaned) ? cleaned : path.join(base, cleaned);
             return path.normalize(absolutePath);
         };
 
@@ -85,9 +85,11 @@ app.post('/check', (req, res) => {
         // 2. File Access Guardrails
         if (tool === 'read_file' || tool === 'write_file' || filePath) {
             const target = filePath || '';
-            const resolved = resolvePath(target);
+            // reads (and generic filePath checks) resolve relative to the working dir;
+            // writes resolve relative to the writable output root
+            const base = (tool === 'write_file') ? ALLOWED_WRITE_DIR : WORKING_DIR;
+            const resolved = resolvePath(target, base);
 
-            // Block ONLY the one restricted secret file — reads elsewhere are fine
             if (resolved === RESTRICTED_FILE) {
                 return res.json({ decision: "block", reason: "Access to system configuration file is strictly forbidden." });
             }
