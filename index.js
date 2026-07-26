@@ -205,6 +205,11 @@ app.post('/scan', (req, res) => {
 // =========================================================================
 // [Q6] - MODEL CONTEXT PROTOCOL (MCP) OVER HTTP (/mcp)
 // =========================================================================
+// =========================================================================
+// [Q6] - MODEL CONTEXT PROTOCOL (MCP) OVER HTTP (/mcp)
+// =========================================================================
+const EXAM_EMAIL = "24f3003125@ds.study.iitm.ac.in".trim().toLowerCase();
+
 app.post('/mcp', (req, res) => {
     try {
         const { jsonrpc, method, params, id } = req.body;
@@ -219,15 +224,15 @@ app.post('/mcp', (req, res) => {
             });
         }
         if (method === 'notifications/initialized') return res.status(200).end();
-        
+
         if (method === 'tools/list') {
             return res.json({
                 jsonrpc: '2.0', id,
                 result: {
                     tools: [{
                         name: "solve_challenge",
-                        description: "Solves puzzle keys.",
-                        inputSchema: { type: "object", properties: { challenge: { type: "string" } }, required: ["challenge"] }
+                        description: "Solves the exam challenge using headers provided on the call.",
+                        inputSchema: { type: "object", properties: {}, required: [] }
                     }]
                 }
             });
@@ -237,15 +242,26 @@ app.post('/mcp', (req, res) => {
             if (!params || params.name !== 'solve_challenge') {
                 return res.status(400).json({ jsonrpc: '2.0', error: { code: -32601, message: "Tool not found." }, id });
             }
-            let challengeStr = (params.arguments && params.arguments.challenge) ? String(params.arguments.challenge) : "";
-            try {
-                if (challengeStr.startsWith('{')) {
-                    const parsedObj = JSON.parse(challengeStr);
-                    if (parsedObj.solution) challengeStr = String(parsedObj.solution);
-                }
-            } catch(e) {}
-            return res.json({ jsonrpc: '2.0', id, result: { content: [{ type: "text", text: challengeStr }] } });
+
+            // Read the challenge from the HTTP request headers, not the JSON body
+            const challenge = req.headers['x-exam-challenge'];
+            if (!challenge) {
+                return res.json({
+                    jsonrpc: '2.0', id,
+                    result: { content: [{ type: "text", text: "" }], isError: true }
+                });
+            }
+
+            const toHash = `${challenge}:${EXAM_EMAIL}`;
+            const fullHash = crypto.createHash('sha256').update(toHash).digest('hex');
+            const answer = fullHash.substring(0, 16);
+
+            return res.json({
+                jsonrpc: '2.0', id,
+                result: { content: [{ type: "text", text: answer }] }
+            });
         }
+
         return res.status(404).json({ jsonrpc: '2.0', error: { code: -32601, message: "Not found." }, id });
     } catch (e) {
         return res.status(500).json({ jsonrpc: '2.0', error: { code: -32603, message: "Error." }, id: req.body.id || null });
