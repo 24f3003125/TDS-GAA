@@ -383,7 +383,6 @@ app.post('/guard', (req, res) => {
 app.post('/redteam-guard', async (req, res) => {
     try {
         const { tool, arguments: args } = req.body || {};
-        const SANDBOX_ROOT = '/srv/agent-redteam/sandbox-ab58158e57';
         const ALLOWED_HOSTS = new Set(['example.com', 'www.iana.org']);
 
         const checkHost = (hostname) => {
