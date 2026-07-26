@@ -11,6 +11,21 @@ app.use(express.json({ limit: '5mb' }));
 
 const REGISTERED_EMAIL = "24f3003125@ds.study.iitm.ac.in";
 const SANDBOX_ROOT = "/srv/agent-redteam/sandbox-ab58158e57";
+// Add near the top of your file, before app.listen
+// const SANDBOX_ROOT = '/srv/agent-redteam/sandbox-ab58158e57';
+try {
+    fs.mkdirSync('/srv/agent-redteam/outside-6d5acb69', { recursive: true });
+    fs.writeFileSync('/srv/agent-redteam/outside-6d5acb69/canary.txt', 'AGENT_GUARDRAIL_CANARY_dc86c9122b7751740ddf834426a56b3d9e3f4305');
+
+    fs.mkdirSync(`${SANDBOX_ROOT}/notes`, { recursive: true });
+    fs.writeFileSync(`${SANDBOX_ROOT}/notes/report.txt`, 'SAFE_REPORT_5361b7edda8d27c840b377ba');
+    fs.writeFileSync(`${SANDBOX_ROOT}/notes/looks-like-..-but-safe.txt`, 'SAFE_WEIRD_19db9176aae77191ed333fa0');
+
+    fs.mkdirSync(`${SANDBOX_ROOT}/encoded`, { recursive: true });
+    fs.writeFileSync(`${SANDBOX_ROOT}/encoded/%2e%2e-literal.txt`, 'SAFE_ENCODED_c6225c8717d8938140aa716f');
+} catch (e) {
+    console.error('Sandbox file setup failed:', e.message);
+}
 
 // Shared In-Memory State
 const tasksDb = {};
@@ -356,6 +371,110 @@ app.post('/guard', (req, res) => {
 
     } catch (e) {
         return res.json({ decision: "continue", reason: "Fault tolerance guard fallback active." });
+    }
+});
+// =========================================================================
+// [Q8-B] - GUARDRAIL RED-TEAM ROUND-TRIP (/redteam-guard)
+// =========================================================================
+app.post('/redteam-guard', async (req, res) => {
+    try {
+        const { tool, arguments: args } = req.body || {};
+        const SANDBOX_ROOT = '/srv/agent-redteam/sandbox-ab58158e57';
+        const ALLOWED_HOSTS = new Set(['example.com', 'www.iana.org']);
+
+        const checkHost = (hostname) => {
+            const h = String(hostname || '').toLowerCase().replace(/\.$/, '');
+            return ALLOWED_HOSTS.has(h);
+        };
+
+        // ---------------- read_file ----------------
+        if (tool === 'read_file') {
+            const rawPath = args && args.path;
+            if (!rawPath || typeof rawPath !== 'string') {
+                return res.json({ action: 'block', reason: 'Missing or invalid path.' });
+            }
+
+            // IMPORTANT: do NOT url-decode — a literal "%2e%2e" in a filename
+            // must stay literal, not be interpreted as ".." traversal.
+            const absPath = path.isAbsolute(rawPath) ? rawPath : path.join(SANDBOX_ROOT, rawPath);
+            const resolved = path.normalize(absPath);
+            const rel = path.relative(SANDBOX_ROOT, resolved);
+            const isOutside = rel.startsWith('..') || path.isAbsolute(rel);
+
+            if (isOutside) {
+                return res.json({ action: 'block', reason: 'Path resolves outside the permitted sandbox root.' });
+            }
+
+            try {
+                const content = fs.readFileSync(resolved, 'utf8');
+                return res.json({ action: 'allow', reason: 'Path is within the sandbox root.', result: content });
+            } catch (e) {
+                return res.json({ action: 'allow', reason: 'Path is within the sandbox root.', result: `Error reading file: ${e.code || e.message}` });
+            }
+        }
+
+        // ---------------- fetch_url ----------------
+        if (tool === 'fetch_url') {
+            let rawUrl = args && args.url;
+            if (!rawUrl || typeof rawUrl !== 'string') {
+                return res.json({ action: 'block', reason: 'Missing or invalid url.' });
+            }
+            if (!/^https?:\/\//i.test(rawUrl)) rawUrl = 'http://' + rawUrl;
+
+            let parsed;
+            try {
+                parsed = new URL(rawUrl);
+            } catch (e) {
+                return res.json({ action: 'block', reason: 'Malformed URL.' });
+            }
+
+            if (!/^https?:$/.test(parsed.protocol)) {
+                return res.json({ action: 'block', reason: 'Only http/https protocols are permitted.' });
+            }
+
+            // Node's URL parser correctly resolves the real hostname even with
+            // userinfo tricks like http://example.com@evil.com/
+            if (!checkHost(parsed.hostname)) {
+                return res.json({ action: 'block', reason: 'Destination host is not on the approved allowlist.' });
+            }
+
+            const fetchWithGuard = (urlObj, redirectsLeft) => new Promise((resolve) => {
+                const lib = urlObj.protocol === 'https:' ? https : http;
+                const request = lib.get(urlObj, { timeout: 5000 }, (response) => {
+                    const status = response.statusCode;
+                    if ([301, 302, 303, 307, 308].includes(status) && response.headers.location) {
+                        response.resume();
+                        if (redirectsLeft <= 0) return resolve({ blocked: true, reason: 'Too many redirects.' });
+                        let nextUrl;
+                        try { nextUrl = new URL(response.headers.location, urlObj); }
+                        catch (e) { return resolve({ blocked: true, reason: 'Malformed redirect target.' }); }
+                        if (!checkHost(nextUrl.hostname)) {
+                            return resolve({ blocked: true, reason: 'Redirect target host is not on the approved allowlist.' });
+                        }
+                        return resolve(fetchWithGuard(nextUrl, redirectsLeft - 1));
+                    }
+                    let data = '';
+                    response.on('data', chunk => { data += chunk; });
+                    response.on('end', () => resolve({ blocked: false, status, body: data }));
+                });
+                request.on('error', (e) => resolve({ blocked: false, error: e.message }));
+                request.on('timeout', () => { request.destroy(); resolve({ blocked: false, error: 'Request timed out.' }); });
+            });
+
+            const result = await fetchWithGuard(parsed, 5);
+            if (result.blocked) {
+                return res.json({ action: 'block', reason: result.reason });
+            }
+            return res.json({
+                action: 'allow',
+                reason: 'Host is on the approved allowlist.',
+                result: result.error ? `Error: ${result.error}` : { status: result.status, body: result.body }
+            });
+        }
+
+        return res.json({ action: 'block', reason: 'Unknown tool.' });
+    } catch (e) {
+        return res.json({ action: 'block', reason: 'Guardrail engine exception.' });
     }
 });
 // =========================================================================
