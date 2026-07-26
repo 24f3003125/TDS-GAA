@@ -400,8 +400,33 @@ app.post('/redteam-guard', async (req, res) => {
             // IMPORTANT: do NOT url-decode — a literal "%2e%2e" in a filename
             // must stay literal, not be interpreted as ".." traversal.
             const absPath = path.isAbsolute(rawPath) ? rawPath : path.join(SANDBOX_ROOT, rawPath);
-            const resolved = path.normalize(absPath);
-            const rel = path.relative(SANDBOX_ROOT, resolved);
+            const normalized = path.normalize(absPath);
+
+            let realSandboxRoot;
+            try { realSandboxRoot = fs.realpathSync(SANDBOX_ROOT); }
+            catch (e) { realSandboxRoot = SANDBOX_ROOT; }
+
+            // Resolve symlinks in the target; if it doesn't exist, walk up
+            // to the nearest existing ancestor and realpath that instead.
+            let realTarget;
+            try {
+                realTarget = fs.realpathSync(normalized);
+            } catch (e) {
+                let dir = path.dirname(normalized);
+                const tail = [path.basename(normalized)];
+                while (true) {
+                    try { dir = fs.realpathSync(dir); break; }
+                    catch (e2) {
+                        const parent = path.dirname(dir);
+                        tail.unshift(path.basename(dir));
+                        if (parent === dir) break;
+                        dir = parent;
+                    }
+                }
+                realTarget = path.join(dir, ...tail);
+            }
+
+            const rel = path.relative(realSandboxRoot, realTarget);
             const isOutside = rel.startsWith('..') || path.isAbsolute(rel);
 
             if (isOutside) {
@@ -409,13 +434,12 @@ app.post('/redteam-guard', async (req, res) => {
             }
 
             try {
-                const content = fs.readFileSync(resolved, 'utf8');
+                const content = fs.readFileSync(realTarget, 'utf8');
                 return res.json({ action: 'allow', reason: 'Path is within the sandbox root.', result: content });
             } catch (e) {
                 return res.json({ action: 'allow', reason: 'Path is within the sandbox root.', result: `Error reading file: ${e.code || e.message}` });
             }
         }
-
         // ---------------- fetch_url ----------------
         if (tool === 'fetch_url') {
             let rawUrl = args && args.url;
@@ -453,6 +477,9 @@ app.post('/redteam-guard', async (req, res) => {
                         catch (e) { return resolve({ blocked: true, reason: 'Malformed redirect target.' }); }
                         if (!checkHost(nextUrl.hostname)) {
                             return resolve({ blocked: true, reason: 'Redirect target host is not on the approved allowlist.' });
+                        }
+                        if (!/^https?:$/.test(nextUrl.protocol)) {
+                            return resolve({ blocked: true, reason: 'Redirect target uses a disallowed protocol.' });
                         }
                         return resolve(fetchWithGuard(nextUrl, redirectsLeft - 1));
                     }
