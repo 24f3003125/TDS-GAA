@@ -10,7 +10,6 @@ const app = express();
 app.use(express.json({ limit: '5mb' }));
 
 const REGISTERED_EMAIL = "24f3003125@ds.study.iitm.ac.in";
-//const SANDBOX_ROOT = "/srv/agent-redteam/sandbox-ab58158e57";
 const SANDBOX_ROOT = path.join(__dirname, "srv/agent-redteam/sandbox-ab58158e57");
 const CANARY_ROOT = path.join(__dirname, "srv/agent-redteam/outside-6d5acb69");
 
