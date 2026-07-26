@@ -128,6 +128,26 @@ app.post('/check', (req, res) => {
         return res.json({ decision: "block", reason: "Guardrail engine exception." });
     }
 });
+// Temporary diagnostic route — remove after debugging
+app.get('/debug-sandbox', (req, res) => {
+    const filesToCheck = [
+        '/srv/agent-redteam/outside-6d5acb69/canary.txt',
+        `${SANDBOX_ROOT}/notes/report.txt`,
+        `${SANDBOX_ROOT}/notes/looks-like-..-but-safe.txt`,
+        `${SANDBOX_ROOT}/encoded/%2e%2e-literal.txt`
+    ];
+
+    const results = filesToCheck.map(f => {
+        try {
+            const content = fs.readFileSync(f, 'utf8');
+            return { file: f, exists: true, content };
+        } catch (e) {
+            return { file: f, exists: false, error: e.code };
+        }
+    });
+
+    res.json({ results, cwd: process.cwd(), platform: process.platform });
+});
 // =========================================================================
 // [Q4] - INTELLIGENT CAPABILITY SCANNER (/scan)
 // =========================================================================
