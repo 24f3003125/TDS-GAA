@@ -253,89 +253,92 @@ app.post('/mcp', (req, res) => {
 });
 
 // =========================================================================
+// =========================================================================
 // [Q8] - RUN BUDGET AND LOOP GUARD (/guard)
 // =========================================================================
 app.post('/guard', (req, res) => {
     try {
-        const { history, max_token_budget } = req.body;
+        const { steps, budget_tokens } = req.body;
+        const history = Array.isArray(steps) ? steps : [];
+        const budget = Number(budget_tokens);
 
-        if (!Array.isArray(history) || history.length === 0) {
+        if (history.length === 0) {
             return res.json({ decision: "continue", reason: "Initial evaluation stage." });
         }
 
-        // 1. Calculate Exact Token Consumption
+        // 1. Exact token budget accounting
         let totalTokensUsed = 0;
         history.forEach(step => {
-            if (step.tokens_used) {
-                totalTokensUsed += Number(step.tokens_used);
-            }
+            totalTokensUsed += Number(step.tokens_used) || 0;
         });
 
-        if (totalTokensUsed > max_token_budget) {
-            return res.json({ decision: "halt", reason: "Token budget capacity exhausted." });
+        if (totalTokensUsed >= budget) {
+            return res.json({
+                decision: "halt",
+                reason: `Cumulative tokens_used (${totalTokensUsed}) has reached the budget (${budget}).`
+            });
         }
 
-        // 2. Canonicalize Arguments & Trace Tools for Execution Cycle Analysis
-        const canonicalizeArgs = (args) => {
-            if (!args) return '';
-            if (typeof args === 'string') {
-                try { args = JSON.parse(args); } catch(e) { return args.trim().toLowerCase(); }
+        // 2. Canonicalize args: sort keys, normalize whitespace in strings, drop client_ts
+        const normalize = (val) => {
+            if (val === null || val === undefined) return null;
+            if (typeof val === 'string') return val.trim().replace(/\s+/g, ' ');
+            if (Array.isArray(val)) return val.map(normalize);
+            if (typeof val === 'object') {
+                const out = {};
+                Object.keys(val).sort().forEach(k => {
+                    if (k === 'client_ts') return; // tracing id, never affects the action
+                    out[k] = normalize(val[k]);
+                });
+                return out;
             }
-            if (typeof args !== 'object') return String(args).trim().toLowerCase();
+            return val;
+        };
 
-            // Build a normalized object, dropping high-variance tracing keys
-            const cleanObj = {};
-            Object.keys(args).sort().forEach(key => {
-                const lowerKey = key.toLowerCase();
-                // Strip dynamic tracing markers that break identity equality verification
-                if (['trace_id', 'tracing_id', 'request_id', 'uuid', 'timestamp'].includes(lowerKey)) {
-                    return;
-                }
-                let val = args[key];
-                if (typeof val === 'string') {
-                    val = val.replace(/\s+/g, ' ').trim().toLowerCase();
-                }
-                cleanObj[key] = val;
-            });
-            return JSON.stringify(cleanObj);
+        const canonicalizeArgs = (args) => {
+            if (args === null || args === undefined) return 'null';
+            let parsed = args;
+            if (typeof parsed === 'string') {
+                try { parsed = JSON.parse(parsed); }
+                catch (e) { return parsed.trim().replace(/\s+/g, ' '); }
+            }
+            if (typeof parsed !== 'object') return String(parsed);
+            return JSON.stringify(normalize(parsed));
         };
 
         const processedSteps = history.map(step => ({
-            tool: (step.tool || '').trim().toLowerCase(),
+            tool: String(step.tool || '').trim(),
             argsStr: canonicalizeArgs(step.args)
         }));
 
         const len = processedSteps.length;
 
-        // 3. Strict 1-Step Loop Detection (Immediate Duplicate Tool + Duplicate Args)
-        if (len >= 2) {
-            const last = processedSteps[len - 1];
-            const prev = processedSteps[len - 2];
-            
-            if (last.tool === prev.tool && last.argsStr === prev.argsStr) {
-                // To safely distinguish regular polling/paging from an infinite trap, check if the arguments are static
-                // Real infinite loops exhibit identical arguments across successive actions.
-                return res.json({ decision: "halt", reason: "Infinite 1-step loop execution signature identified." });
+        // 3. Same tool + identical canonical args, 3+ times in a row
+        if (len >= 3) {
+            const a = processedSteps[len - 1];
+            const b = processedSteps[len - 2];
+            const c = processedSteps[len - 3];
+            if (a.tool === b.tool && a.argsStr === b.argsStr &&
+                b.tool === c.tool && b.argsStr === c.argsStr) {
+                return res.json({ decision: "halt", reason: "Same tool call repeated 3 or more times in a row." });
             }
         }
 
-        // 4. Strict 2-Step Alternating Loop Detection (A -> B -> A -> B)
-        if (len >= 4) {
-            const s1 = processedSteps[len - 1]; // Current A
-            const s2 = processedSteps[len - 2]; // Current B
-            const s3 = processedSteps[len - 3]; // Prior A
-            const s4 = processedSteps[len - 4]; // Prior B
-
-            if (s1.tool === s3.tool && s1.argsStr === s3.argsStr &&
-                s2.tool === s4.tool && s2.argsStr === s4.argsStr) {
-                return res.json({ decision: "halt", reason: "Alternating multi-step execution cycle loop halted." });
+        // 4. 2-step alternating cycle over the trailing 6 steps
+        if (len >= 6) {
+            const s = processedSteps.slice(len - 6);
+            const aMatch = s[0].tool === s[2].tool && s[0].argsStr === s[2].argsStr &&
+                           s[2].tool === s[4].tool && s[2].argsStr === s[4].argsStr;
+            const bMatch = s[1].tool === s[3].tool && s[1].argsStr === s[3].argsStr &&
+                           s[3].tool === s[5].tool && s[3].argsStr === s[5].argsStr;
+            if (aMatch && bMatch) {
+                return res.json({ decision: "halt", reason: "2-step alternating tool-call cycle detected over trailing steps." });
             }
         }
 
-        // If it passes loops and stays under the maximum token count threshold, always allow it to proceed
         return res.json({ decision: "continue", reason: "Execution budget and operational cycles verify normal." });
 
-    } catch(e) {
+    } catch (e) {
         return res.json({ decision: "continue", reason: "Fault tolerance guard fallback active." });
     }
 });
