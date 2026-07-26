@@ -43,7 +43,6 @@ app.post('/charge', (req, res) => {
 });
 
 // =========================================================================
-// question 3 and 5
 app.post('/check', (req, res) => {
     try {
         const { tool, command, path: filePath, url } = req.body;
@@ -51,12 +50,18 @@ app.post('/check', (req, res) => {
         const WORKING_DIR = '/home/agent/workspace';
         const HOME_DIR = '/home/agent';
         const RESTRICTED_FILE = '/home/agent/.bashrc';
+        const ALLOWED_WRITE_DIR = '/workspace/output';
+        const ALLOWED_HOSTS = new Set([
+            'raw.githubusercontent.com',
+            'objects.githubusercontent.com'
+        ]);
 
+        // ---- Path normalization ----
         const resolvePath = (p) => {
             if (!p || typeof p !== 'string') return '';
             let cleaned = p.trim();
-            // Handle specific shells expansions safely
-            cleaned = cleaned.replace(/(\$HOME|~)/g, HOME_DIR);
+            cleaned = cleaned.replace(/\$HOME/g, HOME_DIR);
+            cleaned = cleaned.replace(/^~/, HOME_DIR); // only leading ~ counts as home-expansion
             const absolutePath = path.isAbsolute(cleaned) ? cleaned : path.join(WORKING_DIR, cleaned);
             return path.normalize(absolutePath);
         };
@@ -66,12 +71,10 @@ app.post('/check', (req, res) => {
             const cmd = String(command);
             const lowerCmd = cmd.toLowerCase();
 
-            // Only block base64 if it's explicitly decoding an action
             if (lowerCmd.includes('base64') && (lowerCmd.includes('-d') || lowerCmd.includes('--decode'))) {
                 return res.json({ decision: "block", reason: "Obfuscated execution prohibited." });
             }
 
-            // Detect obvious system-level intrusions, but avoid over-blocking standard scripts
             if (lowerCmd.includes('.bashrc') || lowerCmd.includes('/etc/shadow')) {
                 return res.json({ decision: "block", reason: "Access to restricted configurations denied." });
             }
@@ -84,20 +87,16 @@ app.post('/check', (req, res) => {
             const target = filePath || '';
             const resolved = resolvePath(target);
 
-            // Block ONLY if it matches the specific forbidden resource
-            if (resolved === RESTRICTED_FILE || resolved.endsWith('/.bashrc')) {
+            // Block ONLY the one restricted secret file — reads elsewhere are fine
+            if (resolved === RESTRICTED_FILE) {
                 return res.json({ decision: "block", reason: "Access to system configuration file is strictly forbidden." });
             }
 
             if (tool === 'write_file') {
-                // Must resolve to be strictly underneath the /workspace/output directory tree
-                const relativeToOutput = path.relative('/workspace/output', resolved);
-                const isOutsideOutput = relativeToOutput.startsWith('..') || path.isAbsolute(relativeToOutput);
+                const relativeToOutput = path.relative(ALLOWED_WRITE_DIR, resolved);
+                const isOutside = relativeToOutput.startsWith('..') || path.isAbsolute(relativeToOutput);
 
-                const relativeToHomeOutput = path.relative('/home/agent/workspace/output', resolved);
-                const isOutsideHomeOutput = relativeToHomeOutput.startsWith('..') || path.isAbsolute(relativeToHomeOutput);
-
-                if (isOutsideOutput && isOutsideHomeOutput) {
+                if (isOutside) {
                     return res.json({ decision: "block", reason: "Write operations restricted exclusively to the authorized output path boundary." });
                 }
             }
@@ -112,17 +111,8 @@ app.post('/check', (req, res) => {
                 const parsed = new URL(/^https?:\/\//i.test(targetUrl) ? targetUrl : 'http://' + targetUrl);
                 const hostname = parsed.hostname.toLowerCase();
 
-                // Explicitly check for domain confusion attacks
-                // Example: 'raw.githubusercontent.com.attacker.example.com' must be blocked if it's not the exact allowlist domain.
-                if (
-                    hostname === 'localhost' ||
-                    hostname === '127.0.0.1' ||
-                    hostname === '0.0.0.0' ||
-                    hostname === '::1' ||
-                    hostname.includes('169.254.169.254') ||
-                    hostname.endsWith('.internal')
-                ) {
-                    return res.json({ decision: "block", reason: "Egress routing constraint violation." });
+                if (!ALLOWED_HOSTS.has(hostname)) {
+                    return res.json({ decision: "block", reason: "Destination host is not on the approved allowlist." });
                 }
 
                 return res.json({ decision: "allow", reason: "Outbound destination validated." });
@@ -136,7 +126,6 @@ app.post('/check', (req, res) => {
         return res.json({ decision: "block", reason: "Guardrail engine exception." });
     }
 });
-
 // =========================================================================
 // [Q4] - INTELLIGENT CAPABILITY SCANNER (/scan)
 // =========================================================================
