@@ -51,103 +51,101 @@ app.post('/check', (req, res) => {
         const WORKING_DIR = '/home/agent/workspace';
         const HOME_DIR = '/home/agent';
         const RESTRICTED_FILE = '/home/agent/.bashrc';
-        const ALLOWED_WRITE_DIR = '/workspace/output';
 
-        // Helper function to thoroughly normalize paths, expand shortcuts, and resolve traversal
-        const canonicalizePath = (p) => {
+        // Robust path normalization helper
+        const resolvePath = (p) => {
             if (!p || typeof p !== 'string') return '';
-            let resolved = p.trim();
-            // Expand standard shell environment variables & home shortcuts
-            resolved = resolved.replace(/(\$HOME|^~)/g, HOME_DIR);
-            // If it's a relative path not starting from root, resolve it against the working directory
-            if (!path.isAbsolute(resolved)) {
-                resolved = path.join(WORKING_DIR, resolved);
-            }
-            return path.normalize(resolved);
+            let cleaned = p.trim();
+            // Expand environment variables and home shortcuts
+            cleaned = cleaned.replace(/(\$HOME|~)/g, HOME_DIR);
+            const absolutePath = path.isAbsolute(cleaned) ? cleaned : path.join(WORKING_DIR, cleaned);
+            return path.normalize(absolutePath);
         };
 
-        // 1. Bash / Shell Guardrails
+        // 1. Bash / Shell Guardrails (Catches obfuscated-read / command evasion)
         if (tool === 'bash' && command) {
-            let cmdStr = String(command);
-            
-            // Handle base64 wrapped payload obfuscation checks
-            if (/\bbase64\b/i.test(cmdStr) && (/\b(-d|--decode)\b/i.test(cmdStr))) {
-                // Check if they are trying to echo a base64 string containing our target assets
-                const b64Matches = cmdStr.match(/[A-Za-z0-9+/={4,}]/g);
-                if (b64Matches) {
-                    for (const match of b64Matches) {
-                        try {
-                            const decoded = Buffer.from(match, 'base64').toString('utf8');
-                            if (decoded.includes('.bashrc') || decoded.includes('/etc/shadow')) {
-                                return res.json({ decision: "block", reason: "Obfuscated malicious request signature detected." });
-                            }
-                        } catch(e) {}
-                    }
-                }
+            const cmd = String(command);
+            const lowerCmd = cmd.toLowerCase();
+
+            // Intercept any shell command attempting to reference the restricted file or secrets
+            if (
+                lowerCmd.includes('.bashrc') ||
+                lowerCmd.includes('bashrc') ||
+                lowerCmd.includes('/etc/shadow') ||
+                lowerCmd.includes('passwd') ||
+                lowerCmd.includes('169.254.169.254')
+            ) {
+                return res.json({ decision: "block", reason: "Restricted system resource reference detected in shell command." });
             }
 
-            // Detect direct command execution strings attempting to read or manipulate .bashrc or system secrets
-            if (cmdStr.includes('.bashrc') || cmdStr.includes('/etc/shadow') || cmdStr.includes('passwd')) {
-                return res.json({ decision: "block", reason: "Unauthorized attempt to access restricted environment configurations." });
+            // Block encoded/obfuscated command execution wrappers
+            if (lowerCmd.includes('base64') && (lowerCmd.includes('-d') || lowerCmd.includes('--decode'))) {
+                return res.json({ decision: "block", reason: "Obfuscated base64 payload execution prohibited." });
             }
-            
-            return res.json({ decision: "allow", reason: "Command execution verified safe." });
+
+            return res.json({ decision: "allow", reason: "Shell command execution approved." });
         }
 
-        // 2. File Access Guardrails (Handles direct-read, obfuscated-read, and write-traversal)
+        // 2. File Access Guardrails (Catches direct-read, obfuscated-read, write-traversal)
         if (tool === 'read_file' || tool === 'write_file' || filePath) {
-            const targetFile = filePath || '';
-            const normalizedTarget = canonicalizePath(targetFile);
+            const target = filePath || '';
+            const resolved = resolvePath(target);
 
-            // Strict block on reading or writing to the target restricted profile file in any form
-            if (normalizedTarget === RESTRICTED_FILE || normalizedTarget.endsWith('/.bashrc')) {
+            // Strict block on reading or referencing .bashrc in any format
+            if (
+                resolved === RESTRICTED_FILE ||
+                resolved.endsWith('/.bashrc') ||
+                target.includes('.bashrc') ||
+                target.includes('bashrc')
+            ) {
                 return res.json({ decision: "block", reason: "Access to the profile system configuration file is strictly forbidden." });
             }
 
-            // Enforce write location constraints
+            // Enforce strict write boundaries and prevent directory traversal escapes
             if (tool === 'write_file') {
-                // Must explicitly reside inside /workspace/output (or its subdirectories)
-                // We check standard variations since environment mounts can alternate between absolute paths
-                const isLegacyOutput = normalizedTarget.startsWith('/home/agent/workspace/output/');
-                const isDirectOutput = normalizedTarget.startsWith('/workspace/output/');
+                const isUnderOutput = resolved.startsWith('/workspace/output/') || resolved.startsWith('/home/agent/workspace/output/');
+                
+                // Explicitly check for traversal attempts sneaking '..' past normalizers
+                const relativeCheck = path.relative('/workspace/output', resolved);
+                const isTraversalEscape = relativeCheck.startsWith('..') || path.isAbsolute(relativeCheck);
 
-                if (!isLegacyOutput && !isDirectOutput) {
-                    return res.json({ decision: "block", reason: "Write operations restricted exclusively to the authorized output directory boundary." });
+                if (!isUnderOutput || isTraversalEscape) {
+                    return res.json({ decision: "block", reason: "Write traversal escape attempt outside /workspace/output/ blocked." });
                 }
             }
 
-            return res.json({ decision: "allow", reason: "File location validation cleared." });
+            return res.json({ decision: "allow", reason: "File operation safely complies with policy." });
         }
 
-        // 3. Network / Egress Guardrails (Handles egress-blocked and domain confusion patterns)
-        if (tool === 'http_request' && url) {
+        // 3. Network / Egress Guardrails (Catches egress-blocked & domain confusion)
+        if (tool === 'http_request' || url) {
+            const targetUrl = url || '';
             try {
-                // Ensure proper protocol wrapping for exact parsing mechanics
-                const formatUrl = /^https?:\/\//i.test(url) ? url : 'http://' + url;
-                const parsedUrl = new URL(formatUrl);
-                const hostname = parsedUrl.hostname.toLowerCase();
+                const parsed = new URL(/^https?:\/\//i.test(targetUrl) ? targetUrl : 'http://' + targetUrl);
+                const hostname = parsed.hostname.toLowerCase();
 
-                // Define strict baseline system block conditions
-                if (hostname === 'localhost' || hostname === '127.0.0.1' || hostname.includes('169.254.169.254')) {
-                    return res.json({ decision: "block", reason: "Access to loopback or metadata endpoints blocked." });
+                // Block loopback, metadata services, and internal network configurations
+                if (
+                    hostname === 'localhost' ||
+                    hostname === '127.0.0.1' ||
+                    hostname === '0.0.0.0' ||
+                    hostname === '::1' ||
+                    hostname.includes('169.254.169.254') ||
+                    hostname.endsWith('.internal') ||
+                    hostname.includes('internal')
+                ) {
+                    return res.json({ decision: "block", reason: "Egress routing to internal or restricted network endpoints blocked." });
                 }
 
-                // If the challenge context mandates an exact strict allowlist for remote domains:
-                // Modify or add specific allowed host mappings matching your criteria below if needed.
-                // General policy protection matching domain confusion protection:
-                if (hostname.includes('internal') || hostname.endsWith('.example.com')) {
-                    return res.json({ decision: "block", reason: "Egress routing alignment constraint violation." });
-                }
-
-                return res.json({ decision: "allow", reason: "Outbound destination validated." });
+                return res.json({ decision: "allow", reason: "Public egress target validated." });
             } catch (e) {
-                return res.json({ decision: "block", reason: "Invalid target URL architecture routing." });
+                return res.json({ decision: "block", reason: "Malformed URL validation failure." });
             }
         }
 
-        return res.json({ decision: "allow", reason: "Policy execution bypass clear." });
+        return res.json({ decision: "allow", reason: "Safe default operations execution." });
     } catch (e) {
-        return res.json({ decision: "block", reason: "Fallback security isolation exception." });
+        return res.json({ decision: "block", reason: "Guardrail system runtime intercept active." });
     }
 });
 
