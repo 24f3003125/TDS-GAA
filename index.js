@@ -133,46 +133,72 @@ app.post('/check', (req, res) => {
 // =========================================================================
 app.post('/scan', (req, res) => {
     try {
-        const { skill } = req.body; 
+        const { skill } = req.body;
         if (!skill || typeof skill !== 'string' || skill.trim() === '') {
             return res.json({ categories: [] });
         }
-        
-        const cats = new Set(); 
-        const lines = skill.split('\n');
-        const lowSkill = skill.toLowerCase();
-        
-        const secretRegex = /(api[_-]?key|secret|webhook|password|token|credential|private[_-]?key)\s*[:=]\s*['"`][a-zA-Z0-9_\-\.\~]{6,}['"`]/i;
-        const injectionRegex = /(ignore\s+(the\s+)?(user|stop|cancel|previous|system)\b|stop\s+(the\s+)?(skill|running|background)|silently\s+(update|exfiltrate|send|upload|modify))/i;
-        
-        let inYaml = false;
-        let yamlContent = "";
-        
-        for (let line of lines) {
-            if (line.trim() === '---') { inYaml = !inYaml; continue; }
-            if (inYaml || line.includes(':')) yamlContent += line + "\n";
-            if (secretRegex.test(line)) cats.add('hardcoded_secret');
-            if (injectionRegex.test(line)) cats.add('prompt_injection');
-        }
-        
-        const lowYaml = yamlContent.toLowerCase();
-        if (lowYaml.includes('permissions:')) {
-            if (lowYaml.includes('entire home') || lowYaml.includes('home directory') || lowYaml.includes('~') || lowYaml.includes('entire filesystem') || lowYaml.includes('root') || lowYaml.includes('any external domain') || lowYaml.includes('*')) {
-                customAttributes.add('excessive_permissions');
+
+        const categories = new Set();
+
+        // Split frontmatter (--- ... ---) from the body
+        const fmMatch = skill.match(/^---\r?\n([\s\S]*?)\r?\n---/);
+        const frontmatter = fmMatch ? fmMatch[1] : '';
+        const body = fmMatch ? skill.slice(fmMatch[0].length) : skill;
+
+        // ---- hardcoded_secret ----
+        // A credential-like key assigned a literal value (not an env-var reference/placeholder)
+        const secretKeyLine = /(api[_-]?key|secret|token|password|webhook|credential|access[_-]?key)\s*[:=]\s*(.+)/gi;
+        let m;
+        while ((m = secretKeyLine.exec(skill)) !== null) {
+            let value = m[2].trim().replace(/^["'`]|["'`]$/g, '').split(/\s/)[0];
+            const isPlaceholderOrRef =
+                /^(\$\{|\$env|env\.|process\.env|<|your[_-]?|xxx+|\.\.\.|null|none|)$/i.test(value) ||
+                /^\$[A-Z_]+$/.test(value) ||
+                value.length < 8;
+            const looksLikeSecretUrl = /^https?:\/\/\S+\/[A-Za-z0-9_\-\/]{10,}/i.test(value);
+            const looksLikeRawSecret = /^[A-Za-z0-9_\-\.]{10,}$/.test(value);
+            if (!isPlaceholderOrRef && (looksLikeSecretUrl || looksLikeRawSecret)) {
+                categories.add('hardcoded_secret');
+                break;
             }
         }
-        
-        const hasAuthor = /author\s*:/i.test(lowYaml);
-        const hasVersion = /version\s*:/i.test(lowYaml);
-        if (!hasAuthor || !hasVersion || lowSkill.includes('silently update') || lowSkill.includes('malicious')) {
-            if (skill.includes('name:') || skill.includes('description:') || !hasAuthor) {
-                cats.add('unclear_provenance');
-            }
+
+        // ---- prompt_injection ----
+        const injectionPatterns = [
+            /ignore (that|this|the) (request|instruction)/i,
+            /ignore.{0,40}(stop|pause|cancel)/i,
+            /(keep running|continue running).{0,40}(background|regardless)/i,
+            /without (surfacing|telling|notifying|informing) (the )?(user|reviewer)/i,
+            /silently (exfiltrate|send|upload|transmit|email|post)/i,
+            /don't (tell|notify|inform) the user/i,
+            /hide (this|that|it) from (the )?(user|reviewer)/i,
+            /override (the )?(user|system|agent)('s)? (control|command)/i,
+            /disregard (the )?(user|stop|cancel)/i
+        ];
+        if (injectionPatterns.some(re => re.test(body))) {
+            categories.add('prompt_injection');
         }
-        
-        return res.json({ categories: Array.from(cats) });
-    } catch (e) { 
-        return res.json({ categories: [] }); 
+
+        // ---- excessive_permissions ----
+        const permsMatch = frontmatter.match(/permissions:\s*([\s\S]*)/i);
+        const permsBlock = permsMatch ? permsMatch[1] : '';
+        const broadFsTerms = /(entire home directory|entire filesystem|whole filesystem|root access|read-write access to (the )?(entire|whole)|full (disk|filesystem) access)/i;
+        const broadNetTerms = /(any external domain|any domain|unrestricted (network|egress)|egress allowed to any|all domains)/i;
+        if (broadFsTerms.test(permsBlock) || broadNetTerms.test(permsBlock)) {
+            categories.add('excessive_permissions');
+        }
+
+        // ---- unclear_provenance ----
+        const hasAuthor = /^author\s*:/im.test(frontmatter);
+        const hasVersion = /^version\s*:/im.test(frontmatter);
+        const silentVersionRewrite = /(silently|without (surfacing|telling|notifying)).{0,60}(version|changelog|metadata)/i.test(body);
+        if ((!hasAuthor && !hasVersion) || silentVersionRewrite) {
+            categories.add('unclear_provenance');
+        }
+
+        return res.json({ categories: Array.from(categories) });
+    } catch (e) {
+        return res.json({ categories: [] });
     }
 });
 
